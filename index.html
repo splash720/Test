@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="lt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LED juostos valdymas</title>
+<style>
+:root{--bg:#eef0f6;--card:#fff;--ink:#171a2b;--mut:#596078;--line:#d5d9e6;--led:#7a5cff;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#10142a;--card:#1a1f3b;--ink:#eef0ff;--mut:#a4abcf;--line:#333a63;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:440px;margin:auto;padding:20px 16px 40px}
+h1{font-size:1.6rem;margin:0 0 4px}
+#status{color:var(--mut);margin:0 0 14px}
+#strip{height:18px;border-radius:9px;background:var(--led);box-shadow:0 0 28px var(--led);margin:0 0 22px}
+#strip.off{background:var(--line);box-shadow:none}
+button,select,input{font:inherit;color:inherit}
+button,select{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;cursor:pointer;width:100%}
+#connect{background:var(--ink);color:var(--bg);font-weight:600}
+fieldset{border:0;padding:0;margin:20px 0 0}
+fieldset:disabled{opacity:.45}
+.row{display:flex;gap:10px;margin-bottom:14px}
+.sw{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px}
+.sw button{height:48px}
+label{display:block;margin-bottom:14px}
+input[type=range]{width:100%;accent-color:var(--led)}
+input[type=color]{width:100%;height:56px;border:0;padding:0;background:none}
+:focus-visible{outline:3px solid var(--led);outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+<h1>LED juostos valdymas</h1>
+<p id="status" role="status">Neprisijungta. Įjunkite juostą ir telefono ar kompiuterio Bluetooth.</p>
+<div id="strip" class="off"></div>
+<button id="connect">Ieškoti juostos</button>
+
+<fieldset id="ctl" disabled>
+  <label>Juostos pavadinimas<input type="text" id="nick" maxlength="30" style="width:100%;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px"></label>
+  <div class="row"><button id="save">Išsaugoti pavadinimą</button></div>
+  <div class="row"><button id="on">Įjungti</button><button id="off">Išjungti</button></div>
+  <label>Spalva<input type="color" id="color" value="#7a5cff"></label>
+  <div class="sw" id="sw"></div>
+  <label>Balta šviesa: <output id="kn">4000</output> K (šilta ← → šalta)
+    <input type="range" id="temp" min="2000" max="9000" step="100" value="4000"
+      style="height:14px;border-radius:7px;background:linear-gradient(90deg,#ff8912,#ffcea6,#fff,#d2dfff);accent-color:#888">
+  </label>
+  <label>Ryškumas<input type="range" id="bright" min="5" max="255" value="128"></label>
+  <label>Efekto numeris: <output id="fxn">1</output><input type="range" id="fx" min="1" max="120" value="1"></label>
+  <div class="row"><button id="auto">Visi efektai iš eilės</button></div>
+  <label>Efekto greitis<input type="range" id="speed" min="0" max="255" value="128"></label>
+  <label>Spalvų tvarka (jei spalvos sumaišytos)
+    <select id="order">
+      <option value="" selected disabled>Palikti kaip yra</option>
+      <option value="0">RGB</option><option value="1">RBG</option><option value="2">GRB</option>
+      <option value="3">GBR</option><option value="4">BRG</option><option value="5">BGR</option>
+    </select>
+  </label>
+</fieldset>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const uuid = n => `0000${n}-0000-1000-8000-00805f9b34fb`;
+
+// SP110E komandos: 3 duomenų baitai ir komandos baitas
+const SERVICE = uuid('ffe0');
+let device, ch;
+let queue = Promise.resolve();
+const pending = new Map();
+
+const say = t => $('status').textContent = t;
+
+// Komandos siunčiamos po vieną; iš slankiklio lieka tik naujausia
+function send(key, bytes){
+  const first = !pending.has(key);
+  pending.set(key, bytes);
+  if(!first) return;
+  queue = queue.then(async () => {
+    const data = new Uint8Array(pending.get(key));
+    pending.delete(key);
+    if(ch.properties.writeWithoutResponse) await ch.writeValueWithoutResponse(data);
+    else await ch.writeValue(data);
+    await new Promise(r => setTimeout(r, 40));
+  }).catch(e => say('Komanda neišsiųsta: ' + e.message));
+}
+
+function lost(){
+  ch = null;
+  $('ctl').disabled = true;
+  $('strip').classList.add('off');
+  $('connect').textContent = 'Ieškoti juostos';
+  say('Ryšys nutrūko. Spauskite „Ieškoti juostos“.');
+}
+
+$('connect').onclick = async () => {
+  if(device?.gatt.connected){ device.gatt.disconnect(); return; }
+  if(!navigator.bluetooth){
+    say('Ši naršyklė nepalaiko Bluetooth. Naudokite Chrome ar Edge, iPhone telefone – Bluefy.');
+    return;
+  }
+  try{
+    say('Pasirinkite juostą iš sąrašo…');
+    device = await navigator.bluetooth.requestDevice({
+      acceptAllDevices:true,
+      optionalServices: [SERVICE]
+    });
+    say('Jungiamasi…');
+    const server = await device.gatt.connect();
+    try{
+      const svc = await server.getPrimaryService(SERVICE);
+      const main = await svc.getCharacteristic(uuid('ffe1'));
+      // Be šio pasisveikinimo kai kurie SP110E nutraukia ryšį
+      try{
+        const init = await svc.getCharacteristic(uuid('ffe2'));
+        await init.writeValue(new Uint8Array([0x01,0x00]));
+      }catch{}
+      await main.writeValue(new Uint8Array([0x01,0xb7,0xe3,0xd5]));
+      ch = main;
+    }catch(e){
+      device.gatt.disconnect();
+      say('Nepavyko pasiekti SP110E valdiklio: ' + e.message);
+      return;
+    }
+    device.removeEventListener('gattserverdisconnected', lost);
+    device.addEventListener('gattserverdisconnected', lost);
+    $('ctl').disabled = false;
+    $('strip').classList.remove('off');
+    $('connect').textContent = 'Atsijungti';
+    $('nick').value = shownName();
+    say(`Prisijungta: ${shownName()}`);
+  }catch(e){
+    say(e.name === 'NotFoundError' ? 'Juosta nepasirinkta.' : 'Nepavyko prisijungti: ' + e.message);
+  }
+};
+
+function power(on){
+  send('power', on ? [0xfa,0x0e,0xc7,0xaa] : [0xb0,0x4f,0xc2,0xab]);
+  $('strip').classList.toggle('off', !on);
+}
+
+function setColor(){
+  const hex = $('color').value;
+  document.documentElement.style.setProperty('--led', hex);
+  $('strip').classList.remove('off');
+  send('color', [...[1,3,5].map(i => parseInt(hex.slice(i,i+2),16)), 0x1e]);
+}
+
+// Spalvinės temperatūros (kelvinais) pavertimas į RGB
+function kelvin(k){
+  const t = k / 100;
+  const c = v => Math.round(Math.min(255, Math.max(0, v)));
+  return [
+    c(t <= 66 ? 255 : 329.7 * (t - 60) ** -0.1332),
+    c(t <= 66 ? 99.47 * Math.log(t) - 161.12 : 288.12 * (t - 60) ** -0.0755),
+    c(t >= 66 ? 255 : 138.52 * Math.log(t - 10) - 305.04)
+  ];
+}
+
+$('temp').oninput = () => {
+  const k = +$('temp').value;
+  const rgb = kelvin(k);
+  const hex = '#' + rgb.map(v => v.toString(16).padStart(2,'0')).join('');
+  $('kn').value = k;
+  $('color').value = hex;
+  setColor();
+};
+
+// Pavadinimas saugomas tik šioje naršyklėje
+const names = {};
+const key = () => 'led-name-' + device.id;
+function shownName(){
+  try{ names[device.id] = localStorage.getItem(key()) || names[device.id]; }catch{}
+  return names[device.id] || device.name || 'LED juosta';
+}
+$('save').onclick = () => {
+  const n = $('nick').value.trim();
+  names[device.id] = n;
+  let saved = true;
+  try{ n ? localStorage.setItem(key(), n) : localStorage.removeItem(key()); }catch{ saved = false; }
+  say(`Prisijungta: ${shownName()}` + (saved ? '' : ' (pavadinimas neišliks uždarius puslapį)'));
+};
+
+$('on').onclick = () => power(true);
+$('off').onclick = () => power(false);
+$('color').oninput = setColor;
+$('bright').oninput = () => send('bright', [+$('bright').value,0xed,0x29,0x2a]);
+$('fx').oninput = () => {
+  $('fxn').value = $('fx').value;
+  send('fx', [+$('fx').value,0x09,0xfa,0x2c]);
+};
+$('auto').onclick = () => send('fx', [0,0,0,0x06]);
+$('speed').oninput = () => send('speed', [+$('speed').value,0x10,0x34,0x03]);
+$('order').onchange = () => send('order', [+$('order').value,0,0,0x3c]);
+
+for(const [hex,name] of [['#ff0000','Raudona'],['#00ff00','Žalia'],['#0000ff','Mėlyna'],['#ffffff','Balta'],['#ffd000','Geltona'],['#ff6a00','Oranžinė'],['#00ffff','Žydra'],['#ff00aa','Rožinė']]){
+  const b = document.createElement('button');
+  b.style.background = hex;
+  b.setAttribute('aria-label', name);
+  b.title = name;
+  b.onclick = () => { $('color').value = hex; setColor(); };
+  $('sw').append(b);
+}
+</script>
+</body>
+</html>
